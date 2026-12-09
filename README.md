@@ -15,9 +15,12 @@ The debug APK goes to `app/build/outputs/apk/debug/app-debug.apk` and supports A
 ## Shared-phone smoke test
 
 1. Create a Game from Farkle, save it, and start a session with two names.
-2. Add 650 points from the overview. Advance the turn, leave the app, and resume. Check the score and current turn.
-3. Undo the score change and open Activity to see both entries.
-4. Finish the session, select a winner, and open it from History. Start a rematch to check that the names carry over and the scores reset.
-5. Start a Catan session, take cards from the supply, and trade resources between two seats. Verify that each player's total resource count updates and a transfer the sender cannot cover leaves both seats unchanged.
+2. Check that the current player is highlighted. In Quick adjustments below the player list, enter a custom amount of 650. Advance the turn and check that the highlight and adjustment target move to the next player. Tap a player name to view details.
+3. Leave the app and resume. Check the score and current turn.
+4. Undo the score change and open Activity to see both entries.
+5. Finish the session, select a winner, and open it from History. Start a rematch to check that the names carry over and the scores reset.
+6. Start a Catan session, take cards from the supply, and trade resources between two seats. Verify that each player's total resource count updates and a transfer the sender cannot cover leaves both seats unchanged.
+
+To enable Quick adjustments on a Game's overview, turn on turn tracking and choose a Quick adjustments counter in Game setup.
 
 Visibility settings are stored in saved Games for future hosted play. Shared-phone play gives the scorekeeper access to all player values.

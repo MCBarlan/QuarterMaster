@@ -2,9 +2,11 @@ package com.quartermaster.app;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
 import android.text.InputType;
 import android.util.AtomicFile;
@@ -38,10 +40,16 @@ import java.util.Date;
 import java.util.List;
 
 public final class MainActivity extends Activity {
-    private static final int INK = Color.rgb(29, 40, 38);
-    private static final int GREEN = Color.rgb(27, 87, 69);
-    private static final int PAPER = Color.rgb(245, 246, 240);
+    private static final int INK = Color.rgb(247, 239, 242);
+    private static final int MUTED = Color.rgb(205, 189, 197);
+    private static final int RED = Color.rgb(172, 45, 65);
+    private static final int ACCENT = Color.rgb(255, 137, 149);
+    private static final int BACKGROUND = Color.rgb(21, 18, 22);
+    private static final int SURFACE = Color.rgb(37, 30, 39);
+    private static final int SECONDARY = Color.rgb(53, 40, 52);
+    private static final int CURRENT_TURN = Color.rgb(67, 33, 43);
     private LinearLayout body;
+    private ScrollView screenScroll;
     private Runnable back;
     private GameState state;
     private AtomicFile storage;
@@ -49,8 +57,6 @@ public final class MainActivity extends Activity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        getWindow().setStatusBarColor(GREEN);
-        getWindow().setNavigationBarColor(GREEN);
         storage = new AtomicFile(new File(getFilesDir(), "quartermaster.dat"));
         restore();
     }
@@ -140,7 +146,7 @@ public final class MainActivity extends Activity {
         List<String> shortcuts = new ArrayList<>();
         shortcuts.add("None");
         for (Counter counter : game.counters) shortcuts.add(counter.name);
-        Spinner shortcut = spinner(body, "Overview shortcut", shortcuts, game.shortcut + 1);
+        Spinner shortcut = spinner(body, "Quick adjustments counter (with turn tracking)", shortcuts, game.shortcut + 1);
         Runnable update = () -> {
             game.name = value(name);
             game.turns = turns.isChecked();
@@ -295,23 +301,37 @@ public final class MainActivity extends Activity {
 
     private void overview(Session session) {
         screen(session.game.name, this::home);
+        Runnable refresh = () -> {
+            int offset = screenScroll.getScrollY();
+            overview(session);
+            ScrollView updated = screenScroll;
+            updated.post(() -> updated.scrollTo(0, offset));
+        };
         if (session.finished) {
             label(body, session.winners.isEmpty() ? "Finished" : "Winners · " + String.join(", ", session.winners), 20);
-        } else if (session.game.turns) {
-            label(body, "Current turn · " + session.players.get(session.turn), 20);
-            button(body, "Next turn", () -> change(session::nextTurn, () -> overview(session)), true);
         }
         section("Players");
         for (int player = 0; player < session.players.size(); player++) {
             int seat = player;
             LinearLayout card = card();
-            label(card, session.players.get(player), 22);
+            boolean current = !session.finished && session.game.turns && player == session.turn;
+            GradientDrawable surface = background(current ? CURRENT_TURN : SURFACE);
+            if (current) surface.setStroke(dp(1), ACCENT);
+            card.setBackground(tappable(surface));
+            card.setOnClickListener(view -> player(session, seat));
+            card.setFocusable(true);
+            TextView name = label(card, session.players.get(player), 20);
+            name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            if (current) {
+                name.setTextColor(ACCENT);
+                label(card, "Current turn", 14).setTextColor(ACCENT);
+            }
             long resourceCards = 0;
             boolean showResourceCards = false;
             for (int index = 0; index < session.game.counters.size(); index++) {
                 Counter counter = session.game.counters.get(index);
                 int amount = session.values[player][index];
-                if (counter.overview) label(card, counter.name + "  " + amount, 17);
+                if (counter.overview) label(card, counter.name + "  " + amount, 16).setTextColor(MUTED);
                 if (counter.countsAsResourceCard) {
                     showResourceCards = true;
                     resourceCards += amount;
@@ -320,14 +340,14 @@ public final class MainActivity extends Activity {
                     label(card, counter.name + " target reached", 15);
                 }
             }
-            if (showResourceCards) label(card, "Total resource cards  " + resourceCards, 17);
-            LinearLayout actions = row(card);
-            button(actions, "Details", () -> player(session, seat), false);
-            int shortcut = session.game.shortcut;
-            if (!session.finished && shortcut >= 0) {
-                String counter = session.game.counters.get(shortcut).name;
-                button(actions, "Add " + counter, () -> custom(session, seat, shortcut, () -> overview(session)), true);
-            }
+            if (showResourceCards) label(card, "Total resource cards  " + resourceCards, 16).setTextColor(MUTED);
+        }
+        if (!session.finished && session.game.turns && session.game.shortcut >= 0) {
+            section("Quick adjustments");
+            LinearLayout controls = card();
+            Counter counter = session.game.counters.get(session.game.shortcut);
+            label(controls, counter.name + " · " + session.players.get(session.turn), 18);
+            adjustmentControls(controls, session, session.turn, session.game.shortcut, refresh);
         }
         boolean supplies = false;
         for (int index = 0; index < session.game.pools.size(); index++) {
@@ -343,8 +363,9 @@ public final class MainActivity extends Activity {
             button(body, "Rematch", () -> setup(session.game, session.players), true);
             button(body, "Reopen session", () -> change(session::reopen, () -> overview(session)), false);
         } else {
+            if (session.game.turns) button(body, "Next turn", () -> change(session::nextTurn, refresh), true);
             if (session.players.size() > 1) button(body, "Transfer or trade", () -> transfer(session), false);
-            if (session.canUndo()) button(body, "Undo last transaction", () -> change(session::undo, () -> overview(session)), false);
+            if (session.canUndo()) button(body, "Undo last transaction", () -> change(session::undo, refresh), false);
             button(body, "Finish session", () -> finish(session), false);
         }
     }
@@ -356,17 +377,21 @@ public final class MainActivity extends Activity {
             LinearLayout card = card();
             label(card, counter.name, 17);
             label(card, Integer.toString(session.values[seat][index]), 32);
-            if (session.finished) continue;
-            int position = index;
-            LinearLayout presets = row(card);
-            for (int step = 0; step < counter.quick.length; step++) {
-                if (step > 0 && step % 4 == 0) presets = row(card);
-                int amount = counter.quick[step];
-                button(presets, (amount > 0 ? "+" : "") + amount,
-                        () -> change(() -> session.adjust(seat, position, amount), () -> player(session, seat)), false);
-            }
-            button(card, "Custom amount", () -> custom(session, seat, position, () -> player(session, seat)), true);
+            if (!session.finished) adjustmentControls(card, session, seat, index, () -> player(session, seat));
         }
+    }
+
+    private void adjustmentControls(LinearLayout container, Session session, int seat, int counter, Runnable refresh) {
+        int[] amounts = session.game.counters.get(counter).quick;
+        for (int start = 0; start < amounts.length; start += 4) {
+            LinearLayout presets = row(container);
+            for (int index = start; index < Math.min(start + 4, amounts.length); index++) {
+                int amount = amounts[index];
+                button(presets, (amount > 0 ? "+" : "") + amount,
+                        () -> change(() -> session.adjust(seat, counter, amount), refresh), false);
+            }
+        }
+        button(container, "Custom amount", () -> custom(session, seat, counter, refresh), true);
     }
 
     private void custom(Session session, int player, int counter, Runnable refresh) {
@@ -450,15 +475,15 @@ public final class MainActivity extends Activity {
     private void screen(String title, Runnable parent) {
         back = parent;
         ScrollView scroll = new ScrollView(this);
+        screenScroll = scroll;
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(PAPER);
+        scroll.setBackgroundColor(BACKGROUND);
         body = form();
         scroll.addView(body);
         setContentView(scroll);
         if (parent != null) button(body, "Back", parent, false);
         TextView heading = label(body, title, 34);
         heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        heading.setTextColor(GREEN);
     }
 
     @Override
@@ -483,7 +508,7 @@ public final class MainActivity extends Activity {
     private LinearLayout card() {
         LinearLayout card = form();
         card.setPadding(dp(16), dp(12), dp(16), dp(12));
-        card.setBackground(background(Color.WHITE));
+        card.setBackground(background(SURFACE));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.bottomMargin = dp(8);
         body.addView(card, params);
@@ -511,8 +536,8 @@ public final class MainActivity extends Activity {
         button.setAllCaps(false);
         button.setMinHeight(dp(48));
         button.setMinimumHeight(dp(48));
-        button.setTextColor(primary ? Color.WHITE : GREEN);
-        button.setBackground(background(primary ? GREEN : Color.rgb(229, 237, 227)));
+        button.setTextColor(primary ? Color.WHITE : ACCENT);
+        button.setBackground(tappable(background(primary ? RED : SECONDARY)));
         button.setOnClickListener(view -> action.run());
         LinearLayout.LayoutParams params = parent.getOrientation() == LinearLayout.HORIZONTAL
                 ? new LinearLayout.LayoutParams(0, -2, 1)
@@ -529,6 +554,10 @@ public final class MainActivity extends Activity {
         background.setColor(color);
         background.setCornerRadius(dp(12));
         return background;
+    }
+
+    private RippleDrawable tappable(GradientDrawable surface) {
+        return new RippleDrawable(ColorStateList.valueOf(0x30FFFFFF), surface, null);
     }
 
     private EditText field(LinearLayout parent, String title, String initial, boolean numeric) {
