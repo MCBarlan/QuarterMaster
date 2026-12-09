@@ -68,6 +68,7 @@ final class GameState implements Serializable {
         String name;
         boolean turns;
         int shortcut = -1;
+        Integer finalRoundCounter;
         final List<Counter> counters = new ArrayList<>();
         final List<Pool> pools = new ArrayList<>();
 
@@ -79,6 +80,7 @@ final class GameState implements Serializable {
             this(source.name);
             turns = source.turns;
             shortcut = source.shortcut;
+            finalRoundCounter = source.finalRoundCounter;
             pools.addAll(source.pools);
             for (Counter counter : source.counters) counters.add(new Counter(counter));
         }
@@ -92,6 +94,7 @@ final class GameState implements Serializable {
         final int recipient;
         final int[] amounts;
         boolean reversed;
+        Integer endedTurn;
 
         Entry(String description, int player, int recipient, int[] amounts) {
             this.description = description;
@@ -111,6 +114,7 @@ final class GameState implements Serializable {
         final List<String> winners = new ArrayList<>();
         boolean finished;
         int turn;
+        FinalRound finalRound;
 
         Session(Game game, List<String> players, int turn) {
             if (players.isEmpty() || game.counters.isEmpty()) {
@@ -218,6 +222,7 @@ final class GameState implements Serializable {
             apply(entry.player, entry.recipient, negate(entry.amounts));
             entry.reversed = true;
             record("Undid: " + entry.description);
+            rebuildFinalRound();
         }
 
         private Entry lastAdjustment() {
@@ -236,8 +241,44 @@ final class GameState implements Serializable {
 
         void nextTurn() {
             requireOpen();
+            if (finalRound != null && finalRound.turnsLeft == 0) return;
+            Entry entry = new Entry("Turn passed to " + players.get((turn + 1) % players.size()), -1, -1, null);
+            entry.endedTurn = turn;
+            activity.add(entry);
+            if (game.finalRoundCounter != null) {
+                int counter = game.finalRoundCounter;
+                scoreAtTurnEnd(turn, values[turn][counter], game.counters.get(counter).target);
+            }
             turn = (turn + 1) % players.size();
-            record("Turn passed to " + players.get(turn));
+        }
+
+        private void scoreAtTurnEnd(int seat, int score, int target) {
+            if (finalRound == null) {
+                if (score >= target) finalRound = new FinalRound(seat, score, players.size() - 1);
+            } else if (finalRound.turnsLeft > 0 && seat != finalRound.leader) {
+                if (score > finalRound.score) {
+                    finalRound = new FinalRound(seat, score, players.size() - 1);
+                } else {
+                    finalRound.turnsLeft--;
+                }
+            }
+        }
+
+        private void rebuildFinalRound() {
+            if (game.finalRoundCounter == null) return;
+            int counter = game.finalRoundCounter;
+            int[] scores = new int[players.size()];
+            Arrays.fill(scores, game.counters.get(counter).start);
+            finalRound = null;
+            for (Entry entry : activity) {
+                if (entry.amounts != null && !entry.reversed) {
+                    scores[entry.player] += entry.amounts[counter];
+                    if (entry.recipient >= 0) scores[entry.recipient] -= entry.amounts[counter];
+                }
+                if (entry.endedTurn != null) {
+                    scoreAtTurnEnd(entry.endedTurn, scores[entry.endedTurn], game.counters.get(counter).target);
+                }
+            }
         }
 
         void finish(List<String> result) {
@@ -262,10 +303,24 @@ final class GameState implements Serializable {
         }
     }
 
+    static final class FinalRound implements Serializable {
+        private static final long serialVersionUID = 1L;
+        final int leader;
+        final int score;
+        int turnsLeft;
+
+        FinalRound(int leader, int score, int turnsLeft) {
+            this.leader = leader;
+            this.score = score;
+            this.turnsLeft = turnsLeft;
+        }
+    }
+
     static List<Game> starters() {
         Game farkle = new Game("Farkle");
         farkle.turns = true;
         farkle.shortcut = 0;
+        farkle.finalRoundCounter = 0;
         Counter score = new Counter("Score", 0);
         score.min = 0;
         score.target = 10_000;

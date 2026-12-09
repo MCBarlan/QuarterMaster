@@ -147,10 +147,14 @@ public final class MainActivity extends Activity {
         shortcuts.add("None");
         for (Counter counter : game.counters) shortcuts.add(counter.name);
         Spinner shortcut = spinner(body, "Quick adjustments counter (with turn tracking)", shortcuts, game.shortcut + 1);
+        Spinner finalRound = spinner(body, "Final round counter (with a score target and turn tracking)",
+                shortcuts, game.finalRoundCounter == null ? 0 : game.finalRoundCounter + 1);
         Runnable update = () -> {
             game.name = value(name);
             game.turns = turns.isChecked();
             game.shortcut = shortcut.getSelectedItemPosition() - 1;
+            int finalRoundSelection = finalRound.getSelectedItemPosition();
+            game.finalRoundCounter = finalRoundSelection == 0 ? null : finalRoundSelection - 1;
         };
         section("Counters");
         for (int index = 0; index < game.counters.size(); index++) {
@@ -187,6 +191,10 @@ public final class MainActivity extends Activity {
             update.run();
             if (game.name.isEmpty() || game.counters.isEmpty()) {
                 throw new IllegalArgumentException("Enter a Game name and add at least one counter.");
+            }
+            if (game.finalRoundCounter != null
+                    && (!game.turns || game.counters.get(game.finalRoundCounter).target == null)) {
+                throw new IllegalArgumentException("Turn on turn tracking and set a score target for the final round counter.");
             }
             if (original == null) state.games.add(game);
             else state.games.set(state.games.indexOf(original), game);
@@ -252,6 +260,10 @@ public final class MainActivity extends Activity {
                 game.counters.remove(index);
                 if (game.shortcut == index) game.shortcut = -1;
                 else if (game.shortcut > index) game.shortcut--;
+                if (game.finalRoundCounter != null) {
+                    if (game.finalRoundCounter == index) game.finalRoundCounter = null;
+                    else if (game.finalRoundCounter > index) game.finalRoundCounter--;
+                }
                 gameEditor(game, original);
             }, false);
         }
@@ -301,6 +313,8 @@ public final class MainActivity extends Activity {
 
     private void overview(Session session) {
         screen(session.game.name, this::home);
+        GameState.FinalRound finalRound = session.finalRound;
+        boolean finalRoundComplete = finalRound != null && finalRound.turnsLeft == 0;
         Runnable refresh = () -> {
             int offset = screenScroll.getScrollY();
             overview(session);
@@ -314,7 +328,7 @@ public final class MainActivity extends Activity {
         for (int player = 0; player < session.players.size(); player++) {
             int seat = player;
             LinearLayout card = card();
-            boolean current = !session.finished && session.game.turns && player == session.turn;
+            boolean current = !session.finished && !finalRoundComplete && session.game.turns && player == session.turn;
             GradientDrawable surface = background(current ? CURRENT_TURN : SURFACE);
             if (current) surface.setStroke(dp(1), ACCENT);
             card.setBackground(tappable(surface));
@@ -342,7 +356,16 @@ public final class MainActivity extends Activity {
             }
             if (showResourceCards) label(card, "Total resource cards  " + resourceCards, 16).setTextColor(MUTED);
         }
-        if (!session.finished && session.game.turns && session.game.shortcut >= 0) {
+        if (!session.finished && finalRound != null) {
+            section(finalRoundComplete ? "Final round complete" : "Final round");
+            String leader = session.players.get(finalRound.leader);
+            String status = finalRoundComplete
+                    ? leader + " leads with " + finalRound.score
+                    : finalRound.score + " to beat · " + leader + " leads · " + finalRound.turnsLeft
+                            + (finalRound.turnsLeft == 1 ? " turn left" : " turns left");
+            label(body, status, 17).setTextColor(ACCENT);
+        }
+        if (!session.finished && !finalRoundComplete && session.game.turns && session.game.shortcut >= 0) {
             section("Quick adjustments");
             LinearLayout controls = card();
             Counter counter = session.game.counters.get(session.game.shortcut);
@@ -363,7 +386,9 @@ public final class MainActivity extends Activity {
             button(body, "Rematch", () -> setup(session.game, session.players), true);
             button(body, "Reopen session", () -> change(session::reopen, () -> overview(session)), false);
         } else {
-            if (session.game.turns) button(body, "Next turn", () -> change(session::nextTurn, refresh), true);
+            if (session.game.turns && !finalRoundComplete) {
+                button(body, "Next turn", () -> change(session::nextTurn, refresh), true);
+            }
             if (session.players.size() > 1) button(body, "Transfer or trade", () -> transfer(session), false);
             if (session.canUndo()) button(body, "Undo last transaction", () -> change(session::undo, refresh), false);
             button(body, "Finish session", () -> finish(session), false);
@@ -440,7 +465,11 @@ public final class MainActivity extends Activity {
         LinearLayout form = form();
         label(form, "Select one or more winners, or leave the result blank.", 16);
         List<CheckBox> choices = new ArrayList<>();
-        for (String player : session.players) choices.add(check(form, player, false));
+        for (int seat = 0; seat < session.players.size(); seat++) {
+            GameState.FinalRound round = session.finalRound;
+            boolean suggested = round != null && round.turnsLeft == 0 && round.leader == seat;
+            choices.add(check(form, session.players.get(seat), suggested));
+        }
         dialog("Finish session", form, "Finish", () -> {
             List<String> winners = new ArrayList<>();
             for (CheckBox choice : choices) if (choice.isChecked()) winners.add(choice.getText().toString());

@@ -23,4 +23,6 @@ The debug APK goes to `app/build/outputs/apk/debug/app-debug.apk` and supports A
 
 To enable Quick adjustments on a Game's overview, turn on turn tracking and choose a Quick adjustments counter in Game setup.
 
+The editable Farkle starter enables final rounds. In an older saved Game, enable turn tracking, set a score target on a counter, choose that counter under **Final round counter**, and start a new session. At the end of the turn that reaches the target, every other player gets a turn. A player who beats the leader starts a fresh final round. The app suggests the winner when all remaining turns are used.
+
 Visibility settings are stored in saved Games for future hosted play. Shared-phone play gives the scorekeeper access to all player values.
