@@ -252,6 +252,10 @@ final class GameState implements Serializable {
             turn = (turn + 1) % players.size();
         }
 
+        long finalRoundScoreGap() {
+            return (long) finalRound.score - values[turn][game.finalRoundCounter];
+        }
+
         private void scoreAtTurnEnd(int seat, int score, int target) {
             if (finalRound == null) {
                 if (score >= target) finalRound = new FinalRound(seat, score, players.size() - 1);

@@ -35,6 +35,7 @@ import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.text.DateFormat;
+import java.text.NumberFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -359,11 +360,25 @@ public final class MainActivity extends Activity {
         if (!session.finished && finalRound != null) {
             section(finalRoundComplete ? "Final round complete" : "Final round");
             String leader = session.players.get(finalRound.leader);
+            NumberFormat numbers = NumberFormat.getIntegerInstance();
+            String leadingScore = numbers.format(finalRound.score);
             String status = finalRoundComplete
-                    ? leader + " leads with " + finalRound.score
-                    : finalRound.score + " to beat · " + leader + " leads · " + finalRound.turnsLeft
+                    ? leader + " leads with " + leadingScore
+                    : leadingScore + " to beat · " + leader + " leads · " + finalRound.turnsLeft
                             + (finalRound.turnsLeft == 1 ? " turn left" : " turns left");
             label(body, status, 17).setTextColor(ACCENT);
+            if (!finalRoundComplete) {
+                long gap = session.finalRoundScoreGap();
+                String progress;
+                if (gap > 0) {
+                    progress = numbers.format(gap) + " behind · " + numbers.format(gap + 1) + " more to take the lead";
+                } else if (gap == 0) {
+                    progress = "Tied · 1 more to take the lead";
+                } else {
+                    progress = numbers.format(-gap) + " ahead · End the turn to take the lead";
+                }
+                label(body, session.players.get(session.turn) + " · " + progress, 16);
+            }
         }
         if (!session.finished && !finalRoundComplete && session.game.turns && session.game.shortcut >= 0) {
             section("Quick adjustments");
