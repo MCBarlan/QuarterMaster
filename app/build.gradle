@@ -1,0 +1,21 @@
+plugins {
+    id 'com.android.application' version '8.8.2'
+}
+
+android {
+    namespace 'com.quartermaster.app'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.quartermaster.app'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '0.1-dev'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
