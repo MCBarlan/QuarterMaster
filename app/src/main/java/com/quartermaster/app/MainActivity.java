@@ -7,7 +7,12 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.util.AtomicFile;
 import android.view.View;
@@ -28,6 +33,10 @@ import com.quartermaster.app.GameState.Session;
 import com.quartermaster.app.GameState.SupplyVisibility;
 import com.quartermaster.app.GameState.Visibility;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
@@ -39,6 +48,12 @@ import java.text.NumberFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import javax.net.SocketFactory;
 
 public final class MainActivity extends Activity {
     private static final int INK = Color.rgb(247, 239, 242);
@@ -54,6 +69,30 @@ public final class MainActivity extends Activity {
     private Runnable back;
     private GameState state;
     private AtomicFile storage;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService guestNetwork = Executors.newSingleThreadExecutor();
+    private LocalLink listener;
+    private Session hostedSession;
+    private Runnable hostRefresh;
+    private GuestConnection guest;
+
+    private static final class GuestConnection {
+        final String address;
+        final String code;
+        final String name;
+        final String token;
+        JSONObject snapshot;
+        String status = "Connecting…";
+        boolean overview;
+        boolean busy;
+
+        GuestConnection(String address, String code, String name, String token) {
+            this.address = address;
+            this.code = code;
+            this.name = name;
+            this.token = token;
+        }
+    }
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -85,6 +124,9 @@ public final class MainActivity extends Activity {
             storage.finishWrite(stream);
         } catch (IOException error) {
             if (stream != null) storage.failWrite(stream);
+            if (listener != null) listener.close();
+            listener = null;
+            hostedSession = null;
             restore();
             throw new IllegalArgumentException("Could not save your changes. Free up space and try again.", error);
         }
@@ -93,12 +135,19 @@ public final class MainActivity extends Activity {
     private void home() {
         screen("QuarterMaster", null);
         button(body, "Create a Game", this::starters, true);
+        button(body, "Join local game", this::joinForm, false);
+        if (getPreferences(MODE_PRIVATE).contains("joinCode")) {
+            button(body, "Reconnect to last game", () -> startGuest(
+                    getPreferences(MODE_PRIVATE).getString("joinAddress", ""),
+                    getPreferences(MODE_PRIVATE).getString("joinCode", ""),
+                    getPreferences(MODE_PRIVATE).getString("joinName", "")), false);
+        }
         section("In progress");
         boolean running = false;
         for (Session session : state.sessions) {
             if (session.finished) continue;
             running = true;
-            button(body, sessionTitle(session), () -> overview(session), false);
+            button(body, sessionTitle(session), () -> openSession(session), false);
         }
         if (!running) label(body, "No sessions in progress.", 15);
 
@@ -129,7 +178,7 @@ public final class MainActivity extends Activity {
         String detail = session.finished || !session.game.turns
                 ? String.join(", ", session.players)
                 : "Turn: " + session.players.get(session.turn);
-        return session.game.name + " · " + detail;
+        return session.game.name + " · " + detail + (session.hosted == null ? "" : " · Hosted");
     }
 
     private void starters() {
@@ -288,7 +337,7 @@ public final class MainActivity extends Activity {
 
     private void setup(Game game, List<String> roster) {
         screen("Start " + game.name, this::home);
-        label(body, "Shared phone", 18);
+        CheckBox hosted = check(body, "Host a local game", false);
         EditText names = field(body, "Player names in turn order (one per line)", String.join("\n", roster), false);
         names.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
         names.setMinLines(3);
@@ -306,10 +355,350 @@ public final class MainActivity extends Activity {
             int turn = first == null ? 0 : number(first) - 1;
             if (turn < 0 || turn >= players.size()) throw new IllegalArgumentException("Enter players and a valid starting seat.");
             Session session = new Session(game, players, turn);
+            if (hosted.isChecked()) session.hosted = new HostedGame(players.size());
             state.sessions.add(session);
             save();
-            overview(session);
+            if (session.hosted == null) overview(session);
+            else openHost(session);
         }), true);
+    }
+
+    private void openSession(Session session) {
+        if (session.hosted != null && !session.finished && hostedSession != session) openHost(session);
+        else overview(session);
+    }
+
+    private void openHost(Session session) {
+        if (hostedSession == session && listener != null) {
+            hostLobby(session);
+            return;
+        }
+        if (listener != null) listener.close();
+        listener = null;
+        hostedSession = null;
+        try {
+            listener = new LocalLink(request -> {
+                FutureTask<JSONObject> task = new FutureTask<>(() -> hostRequest(session, request));
+                main.post(task);
+                try {
+                    return task.get(1500, TimeUnit.MILLISECONDS);
+                } catch (Exception unavailable) {
+                    task.cancel(false);
+                    return HostedGame.status("Host is busy. Try again.");
+                }
+            });
+            hostedSession = session;
+            hostLobby(session);
+        } catch (IOException error) {
+            overview(session);
+            toast("Could not start hosting on this phone. Open Local multiplayer to retry.");
+        }
+    }
+
+    private JSONObject hostRequest(Session session, JSONObject request) {
+        if (hostedSession != session) return HostedGame.status("The host has closed this game.");
+        int pending = session.hosted.requests.size();
+        try {
+            JSONObject response = session.hosted.respond(session, request, this::save);
+            if (hostRefresh != null && (pending != session.hosted.requests.size()
+                    || response.has("seat") && !"sync".equals(request.optString("action")))) hostRefresh.run();
+            return response;
+        } catch (JSONException error) {
+            return HostedGame.status("Invalid request.");
+        } catch (IllegalArgumentException | ArithmeticException error) {
+            return HostedGame.status(error.getMessage() == null ? "That change could not be applied." : error.getMessage());
+        }
+    }
+
+    private void hostLobby(Session session) {
+        screen("Local multiplayer", () -> overview(session));
+        hostRefresh = () -> hostLobby(session);
+        List<String> addresses = LocalLink.addresses();
+        label(body, addresses.isEmpty() ? "Connect both phones to the same Wi-Fi or phone hotspot."
+                : "Host address · " + String.join(" / ", addresses), 19);
+        label(body, "Join code · " + session.hosted.code, 24);
+        label(body, "Players enter the address and code on their phones. Choose which seat each phone controls.", 16);
+        section("Seat requests");
+        if (session.hosted.requests.isEmpty()) label(body, "No pending requests.", 16);
+        for (java.util.Map.Entry<String, String> request : session.hosted.requests.entrySet()) {
+            String token = request.getKey();
+            String name = request.getValue();
+            button(body, name + " · Assign seat", () -> assignSeat(session, token, name), false);
+        }
+        section("Seats");
+        for (int seat = 0; seat < session.players.size(); seat++) {
+            label(body, session.players.get(seat) + (session.hosted.remote(seat) ? " · Joined phone" : " · Host managed"), 17);
+        }
+        button(body, "Players Overview", () -> overview(session), true);
+    }
+
+    private void assignSeat(Session session, String token, String name) {
+        LinearLayout form = form();
+        List<Integer> seats = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        for (int seat = 0; seat < session.players.size(); seat++) {
+            if (!session.hosted.remote(seat)) {
+                seats.add(seat);
+                names.add(session.players.get(seat));
+            }
+        }
+        if (seats.isEmpty()) {
+            toast("All seats already have a phone.");
+            return;
+        }
+        Spinner seat = spinner(form, "Seat for " + name, names, 0);
+        dialog("Approve player", form, "Assign seat", () -> {
+            session.hosted.assign(token, seats.get(seat.getSelectedItemPosition()));
+            save();
+            hostLobby(session);
+        });
+    }
+
+    private void joinForm() {
+        screen("Join local game", this::home);
+        label(body, "Connect to the host's Wi-Fi or hotspot, then enter the details shown on the host phone.", 16);
+        EditText address = field(body, "Host address", getPreferences(MODE_PRIVATE).getString("joinAddress", ""), false);
+        address.setInputType(InputType.TYPE_CLASS_PHONE);
+        EditText code = field(body, "Join code", "", true);
+        EditText name = field(body, "Your name", getPreferences(MODE_PRIVATE).getString("joinName", ""), false);
+        button(body, "Join", () -> attempt(() -> {
+            String host = value(address);
+            String pin = value(code);
+            String playerName = value(name);
+            if (!host.matches("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}") || !pin.matches("[0-9]{6}")
+                    || playerName.isEmpty() || playerName.length() > 40) {
+                throw new IllegalArgumentException("Enter the host address, six-digit code, and your name.");
+            }
+            startGuest(host, pin, playerName);
+        }), true);
+    }
+
+    private void startGuest(String address, String code, String name) {
+        android.content.SharedPreferences preferences = getPreferences(MODE_PRIVATE);
+        String key = "device:" + code;
+        String token = preferences.getString(key, UUID.randomUUID().toString());
+        preferences.edit().putString(key, token).putString("joinAddress", address)
+                .putString("joinCode", code).putString("joinName", name).apply();
+        GuestConnection connection = new GuestConnection(address, code, name, token);
+        try {
+            String cached = preferences.getString("snapshot:" + code, null);
+            if (cached != null) connection.snapshot = new JSONObject(cached);
+        } catch (JSONException ignored) {
+            // A missing or unreadable cache can be replaced by the next sync.
+        }
+        guest = connection;
+        guestScreen(connection);
+        guestRequest(connection, "sync", 0, 0);
+    }
+
+    private void guestRequest(GuestConnection connection, String action, int counter, int amount) {
+        JSONObject arguments = new JSONObject();
+        try {
+            arguments.put("counter", counter).put("amount", amount);
+        } catch (JSONException error) {
+            throw new IllegalArgumentException("Invalid adjustment.", error);
+        }
+        guestRequest(connection, action, arguments);
+    }
+
+    private void guestRequest(GuestConnection connection, String action, JSONObject arguments) {
+        if (guest != connection) return;
+        if (connection.busy) {
+            if (!"sync".equals(action)) toast("Syncing with the host. Try again.");
+            return;
+        }
+        connection.busy = true;
+        guestNetwork.execute(() -> {
+            JSONObject response;
+            try {
+                JSONObject request = arguments.put("code", connection.code).put("name", connection.name)
+                        .put("token", connection.token).put("action", action);
+                response = LocalLink.exchange(connection.address, request, guestSockets());
+            } catch (Exception error) {
+                response = HostedGame.status("Host unavailable. Reconnecting…");
+            }
+            JSONObject result = response;
+            main.post(() -> guestResult(connection, action, result));
+        });
+    }
+
+    private SocketFactory guestSockets() {
+        ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
+        if (connectivity != null) {
+            for (Network network : connectivity.getAllNetworks()) {
+                NetworkCapabilities capabilities = connectivity.getNetworkCapabilities(network);
+                if (capabilities != null && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    return network.getSocketFactory();
+                }
+            }
+        }
+        return SocketFactory.getDefault();
+    }
+
+    private void guestResult(GuestConnection connection, String action, JSONObject response) {
+        if (guest != connection || isDestroyed()) return;
+        connection.busy = false;
+        String prior = connection.snapshot == null ? "" : connection.snapshot.toString();
+        String previousStatus = connection.status;
+        if (response.has("seat")) {
+            connection.status = "";
+            connection.snapshot = response;
+            if (!response.toString().equals(prior)) {
+                getPreferences(MODE_PRIVATE).edit().putString("snapshot:" + connection.code, response.toString()).apply();
+            }
+        } else {
+            connection.status = response.optString("status");
+            if (!"sync".equals(action)) toast(connection.status);
+        }
+        if (!previousStatus.equals(connection.status) || connection.snapshot != null
+                && !connection.snapshot.toString().equals(prior)) guestScreen(connection);
+        main.removeCallbacks(guestPoll);
+        main.postDelayed(guestPoll, 1200);
+    }
+
+    private final Runnable guestPoll = () -> {
+        if (guest != null) guestRequest(guest, "sync", 0, 0);
+    };
+
+    private void leaveGuest() {
+        guest = null;
+        main.removeCallbacks(guestPoll);
+        home();
+    }
+
+    private void guestScreen(GuestConnection connection) {
+        int offset = screenScroll == null ? 0 : screenScroll.getScrollY();
+        JSONObject snapshot = connection.snapshot;
+        screen(snapshot == null ? "Join local game" : snapshot.optString("game"), this::leaveGuest);
+        if (!connection.status.isEmpty()) label(body, connection.status, 17).setTextColor(ACCENT);
+        if (snapshot == null) return;
+        boolean editable = connection.status.isEmpty() && !snapshot.optBoolean("finished");
+        int seat = snapshot.optInt("seat");
+        int turn = snapshot.optInt("turn", -1);
+        JSONArray players = snapshot.optJSONArray("players");
+        if (players == null || players.optJSONObject(seat) == null) return;
+        button(body, connection.overview ? "My Player" : "Players Overview", () -> {
+            connection.overview = !connection.overview;
+            screenScroll.scrollTo(0, 0);
+            guestScreen(connection);
+        }, false);
+        if (snapshot.optBoolean("finished")) {
+            JSONArray winners = snapshot.optJSONArray("winners");
+            List<String> names = new ArrayList<>();
+            for (int index = 0; winners != null && index < winners.length(); index++) names.add(winners.optString(index));
+            label(body, names.isEmpty() ? "Session finished" : "Winners · " + String.join(", ", names), 19);
+        }
+        if (turn >= 0) label(body, "Current turn · " + players.optJSONObject(turn).optString("name"), 17).setTextColor(ACCENT);
+        JSONObject round = snapshot.optJSONObject("finalRound");
+        if (round != null) {
+            int left = round.optInt("left");
+            String score = NumberFormat.getIntegerInstance().format(round.optInt("score"));
+            String leader = round.optString("leader");
+            label(body, left == 0 ? "Final round complete · " + leader + " leads with " + score
+                    : "Final round · " + score + " to beat · " + left + (left == 1 ? " turn left" : " turns left"),
+                    17).setTextColor(ACCENT);
+        }
+        for (int index = 0; index < players.length(); index++) {
+            if (!connection.overview && index != seat) continue;
+            JSONObject row = players.optJSONObject(index);
+            LinearLayout card = card();
+            label(card, row.optString("name"), 22).setTextColor(index == turn ? ACCENT : INK);
+            JSONArray values = row.optJSONArray("values");
+            for (int position = 0; position < values.length(); position++) {
+                JSONObject value = values.optJSONObject(position);
+                if (connection.overview && !value.optBoolean("overview")) continue;
+                label(card, value.optString("name") + " · " + value.optInt("amount"), 18);
+                if (!editable || connection.overview) continue;
+                int counter = value.optInt("index");
+                JSONArray presets = value.optJSONArray("presets");
+                for (int start = 0; presets != null && start < presets.length(); start += 4) {
+                    LinearLayout buttons = row(card);
+                    for (int step = start; step < Math.min(start + 4, presets.length()); step++) {
+                        int amount = presets.optInt(step);
+                        button(buttons, (amount > 0 ? "+" : "") + amount,
+                                () -> guestRequest(connection, "adjust", counter, amount), false);
+                    }
+                }
+                button(card, "Custom " + value.optString("name"), () -> {
+                    LinearLayout form = form();
+                    EditText amount = field(form, "Amount (+ add, − subtract)", "", true);
+                    dialog(value.optString("name"), form, "Apply", () -> {
+                        if (connection.busy) throw new IllegalArgumentException("Syncing with the host. Try again.");
+                        guestRequest(connection, "adjust", counter, number(amount));
+                    });
+                }, true);
+            }
+            if (row.has("cards")) label(card, "Total resource cards · " + row.optLong("cards"), 16);
+        }
+        if (editable && seat == turn) button(body, "End my turn", () -> guestRequest(connection, "end", 0, 0), true);
+        if (editable && players.length() > 1) {
+            section("Offers");
+            button(body, "New gift, request, or trade", () -> guestOffer(connection, players, seat), false);
+            JSONArray offers = snapshot.optJSONArray("offers");
+            for (int index = 0; offers != null && index < offers.length(); index++) {
+                JSONObject offer = offers.optJSONObject(index);
+                LinearLayout card = card();
+                label(card, offer.optString("summary"), 17);
+                int id = offer.optInt("id");
+                if (offer.optBoolean("incoming")) {
+                    button(card, "Accept", () -> guestResolve(connection, id, "accept"), true);
+                    button(card, "Decline", () -> guestResolve(connection, id, "decline"), false);
+                } else {
+                    button(card, "Withdraw", () -> guestResolve(connection, id, "withdraw"), false);
+                }
+            }
+        }
+        ScrollView updated = screenScroll;
+        updated.post(() -> updated.scrollTo(0, offset));
+    }
+
+    private void guestResolve(GuestConnection connection, int id, String action) {
+        attempt(() -> {
+            try {
+                guestRequest(connection, action, new JSONObject().put("offer", id));
+            } catch (JSONException error) {
+                throw new IllegalArgumentException("Invalid offer.", error);
+            }
+        });
+    }
+
+    private void guestOffer(GuestConnection connection, JSONArray players, int seat) {
+        LinearLayout form = form();
+        List<String> names = new ArrayList<>();
+        List<Integer> seats = new ArrayList<>();
+        for (int index = 0; index < players.length(); index++) {
+            if (index == seat) continue;
+            names.add(players.optJSONObject(index).optString("name"));
+            seats.add(index);
+        }
+        Spinner recipient = spinner(form, "Other player", names, 0);
+        label(form, "Enter a positive amount to give or a negative amount to request.", 15);
+        JSONArray counters = players.optJSONObject(seat).optJSONArray("values");
+        List<EditText> amounts = new ArrayList<>();
+        for (int index = 0; index < counters.length(); index++) {
+            amounts.add(field(form, counters.optJSONObject(index).optString("name"), "", true));
+        }
+        EditText note = field(form, "Note (optional)", "", false);
+        dialog("New offer", form, "Send offer", () -> {
+            if (connection.busy) throw new IllegalArgumentException("Syncing with the host. Try again.");
+            JSONArray values = new JSONArray();
+            boolean nonzero = false;
+            for (EditText field : amounts) {
+                Integer amount = optional(field);
+                nonzero |= amount != null && amount != 0;
+                values.put(amount == null ? 0 : Math.negateExact(amount));
+            }
+            if (!nonzero || value(note).length() > 300) {
+                throw new IllegalArgumentException("Enter an amount and keep the note at 300 characters or fewer.");
+            }
+            try {
+                JSONObject request = new JSONObject().put("recipient", seats.get(recipient.getSelectedItemPosition()))
+                        .put("amounts", values).put("note", value(note));
+                guestRequest(connection, "propose", request);
+            } catch (JSONException error) {
+                throw new IllegalArgumentException("Invalid offer.", error);
+            }
+        });
     }
 
     private void overview(Session session) {
@@ -322,6 +711,7 @@ public final class MainActivity extends Activity {
             ScrollView updated = screenScroll;
             updated.post(() -> updated.scrollTo(0, offset));
         };
+        if (session == hostedSession) hostRefresh = refresh;
         if (session.finished) {
             label(body, session.winners.isEmpty() ? "Finished" : "Winners · " + String.join(", ", session.winners), 20);
         }
@@ -346,18 +736,21 @@ public final class MainActivity extends Activity {
             for (int index = 0; index < session.game.counters.size(); index++) {
                 Counter counter = session.game.counters.get(index);
                 int amount = session.values[player][index];
-                if (counter.overview) label(card, counter.name + "  " + amount, 16).setTextColor(MUTED);
+                if (counter.overview && hostCanSee(session, player, counter)) {
+                    label(card, counter.name + "  " + amount, 16).setTextColor(MUTED);
+                }
                 if (counter.countsAsResourceCard) {
                     showResourceCards = true;
                     resourceCards += amount;
                 }
-                if (counter.target != null && amount >= counter.target) {
+                if (hostCanSee(session, player, counter) && counter.target != null && amount >= counter.target) {
                     label(card, counter.name + " target reached", 15);
                 }
             }
             if (showResourceCards) label(card, "Total resource cards  " + resourceCards, 16).setTextColor(MUTED);
         }
-        if (!session.finished && finalRound != null) {
+        if (!session.finished && finalRound != null && (session.hosted == null
+                || hostCanSee(session, finalRound.leader, session.game.counters.get(session.game.finalRoundCounter)))) {
             section(finalRoundComplete ? "Final round complete" : "Final round");
             String leader = session.players.get(finalRound.leader);
             NumberFormat numbers = NumberFormat.getIntegerInstance();
@@ -367,7 +760,7 @@ public final class MainActivity extends Activity {
                     : leadingScore + " to beat · " + leader + " leads · " + finalRound.turnsLeft
                             + (finalRound.turnsLeft == 1 ? " turn left" : " turns left");
             label(body, status, 17).setTextColor(ACCENT);
-            if (!finalRoundComplete) {
+            if (!finalRoundComplete && hostCanSee(session, session.turn, session.game.counters.get(session.game.finalRoundCounter))) {
                 long gap = session.finalRoundScoreGap();
                 String progress;
                 if (gap > 0) {
@@ -380,7 +773,8 @@ public final class MainActivity extends Activity {
                 label(body, session.players.get(session.turn) + " · " + progress, 16);
             }
         }
-        if (!session.finished && !finalRoundComplete && session.game.turns && session.game.shortcut >= 0) {
+        if (!session.finished && !finalRoundComplete && session.game.turns && session.game.shortcut >= 0
+                && hostCanSee(session, session.turn, session.game.counters.get(session.game.shortcut))) {
             section("Quick adjustments");
             LinearLayout controls = card();
             Counter counter = session.game.counters.get(session.game.shortcut);
@@ -401,10 +795,15 @@ public final class MainActivity extends Activity {
             button(body, "Rematch", () -> setup(session.game, session.players), true);
             button(body, "Reopen session", () -> change(session::reopen, () -> overview(session)), false);
         } else {
+            if (session.hosted != null) {
+                String requests = session.hosted.requests.isEmpty() ? "" : " · " + session.hosted.requests.size() + " pending";
+                button(body, "Local multiplayer" + requests, () -> openHost(session), false);
+            }
             if (session.game.turns && !finalRoundComplete) {
                 button(body, "Next turn", () -> change(session::nextTurn, refresh), true);
             }
             if (session.players.size() > 1) button(body, "Transfer or trade", () -> transfer(session), false);
+            if (session.hosted != null) hostOffers(session);
             if (session.canUndo()) button(body, "Undo last transaction", () -> change(session::undo, refresh), false);
             button(body, "Finish session", () -> finish(session), false);
         }
@@ -412,8 +811,10 @@ public final class MainActivity extends Activity {
 
     private void player(Session session, int seat) {
         screen(session.players.get(seat), () -> overview(session));
+        if (session == hostedSession) hostRefresh = () -> player(session, seat);
         for (int index = 0; index < session.game.counters.size(); index++) {
             Counter counter = session.game.counters.get(index);
+            if (!hostCanSee(session, seat, counter)) continue;
             LinearLayout card = card();
             label(card, counter.name, 17);
             label(card, Integer.toString(session.values[seat][index]), 32);
@@ -455,14 +856,46 @@ public final class MainActivity extends Activity {
         EditText note = field(form, "Note (optional)", "", false);
         dialog("Transfer or trade", form, "Confirm", () -> {
             int[] amounts = new int[fields.size()];
+            int sender = from.getSelectedItemPosition();
+            int recipient = to.getSelectedItemPosition();
             for (int index = 0; index < amounts.length; index++) {
                 Integer amount = optional(fields.get(index));
                 amounts[index] = amount == null ? 0 : Math.negateExact(amount);
+                Counter counter = session.game.counters.get(index);
+                if (amounts[index] != 0 && !hostCanSee(session, sender, counter)) {
+                    throw new IllegalArgumentException("Use the players' phones to transfer private values.");
+                }
             }
-            session.transfer(from.getSelectedItemPosition(), to.getSelectedItemPosition(), amounts, value(note));
+            if (session.hosted != null && session.hosted.remote(sender)) {
+                throw new IllegalArgumentException("Choose a host-managed seat as the first player.");
+            }
+            if (session.hosted != null && session.hosted.remote(recipient)) {
+                session.hosted.propose(session, sender, recipient, amounts, value(note));
+            } else {
+                session.transfer(sender, recipient, amounts, value(note));
+            }
             save();
             overview(session);
         });
+    }
+
+    private void hostOffers(Session session) {
+        for (int index = 0; index < session.hosted.offers.size(); index++) {
+            HostedGame.Offer offer = session.hosted.offers.get(index);
+            if (offer.closed || session.hosted.remote(offer.sender) && session.hosted.remote(offer.recipient)) continue;
+            int id = index;
+            LinearLayout card = card();
+            label(card, offer.summary(session), 17);
+            if (!session.hosted.remote(offer.recipient)) {
+                button(card, "Accept offer", () -> change(() -> session.hosted.resolve(session, offer.recipient, id, "accept"),
+                        () -> overview(session)), true);
+                button(card, "Decline", () -> change(() -> session.hosted.resolve(session, offer.recipient, id, "decline"),
+                        () -> overview(session)), false);
+            } else {
+                button(card, "Withdraw", () -> change(() -> session.hosted.resolve(session, offer.sender, id, "withdraw"),
+                        () -> overview(session)), false);
+            }
+        }
     }
 
     private void activity(Session session) {
@@ -471,9 +904,27 @@ public final class MainActivity extends Activity {
         for (int index = session.activity.size() - 1; index >= 0; index--) {
             GameState.Entry entry = session.activity.get(index);
             LinearLayout card = card();
-            label(card, entry.description, 17);
+            label(card, descriptionForHost(session, entry), 17);
             label(card, format.format(new Date(entry.time)), 14);
         }
+    }
+
+    private boolean hostCanSee(Session session, int player, Counter counter) {
+        return session.hosted == null || !session.hosted.remote(player) || counter.visibility != Visibility.PRIVATE_TO_ALL;
+    }
+
+    private String descriptionForHost(Session session, GameState.Entry entry) {
+        GameState.Entry original = entry.reverses == null ? entry : session.activity.get(entry.reverses);
+        if (original.amounts == null) return entry.description;
+        for (int index = 0; index < original.amounts.length; index++) {
+            Counter counter = session.game.counters.get(index);
+            if (original.amounts[index] != 0 && (!hostCanSee(session, original.player, counter)
+                    || !hostCanSee(session, original.recipient, counter))) return "Private transaction";
+        }
+        if (session.hosted != null && session.hosted.remote(original.player) && session.hosted.remote(original.recipient)) {
+            return entry.description.split("\\n", 2)[0];
+        }
+        return entry.description;
     }
 
     private void finish(Session session) {
@@ -517,6 +968,7 @@ public final class MainActivity extends Activity {
     }
 
     private void screen(String title, Runnable parent) {
+        hostRefresh = null;
         back = parent;
         ScrollView scroll = new ScrollView(this);
         screenScroll = scroll;
@@ -534,6 +986,15 @@ public final class MainActivity extends Activity {
     public void onBackPressed() {
         if (back == null) super.onBackPressed();
         else back.run();
+    }
+
+    @Override
+    protected void onDestroy() {
+        guest = null;
+        main.removeCallbacks(guestPoll);
+        if (listener != null) listener.close();
+        guestNetwork.shutdownNow();
+        super.onDestroy();
     }
 
     private void section(String title) {

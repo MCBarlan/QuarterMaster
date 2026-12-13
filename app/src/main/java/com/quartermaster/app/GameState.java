@@ -95,6 +95,7 @@ final class GameState implements Serializable {
         final int[] amounts;
         boolean reversed;
         Integer endedTurn;
+        Integer reverses;
 
         Entry(String description, int player, int recipient, int[] amounts) {
             this.description = description;
@@ -115,6 +116,7 @@ final class GameState implements Serializable {
         boolean finished;
         int turn;
         FinalRound finalRound;
+        HostedGame hosted;
 
         Session(Game game, List<String> players, int turn) {
             if (players.isEmpty() || game.counters.isEmpty()) {
@@ -222,6 +224,7 @@ final class GameState implements Serializable {
             apply(entry.player, entry.recipient, negate(entry.amounts));
             entry.reversed = true;
             record("Undid: " + entry.description);
+            activity.get(activity.size() - 1).reverses = activity.indexOf(entry);
             rebuildFinalRound();
         }
 
@@ -287,6 +290,9 @@ final class GameState implements Serializable {
 
         void finish(List<String> result) {
             requireOpen();
+            if (hosted != null) {
+                for (HostedGame.Offer offer : hosted.offers) offer.closed = true;
+            }
             winners.addAll(result);
             finished = true;
             record(result.isEmpty() ? "Session finished" : "Winners: " + String.join(", ", result));
