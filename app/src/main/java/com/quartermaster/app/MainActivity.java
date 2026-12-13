@@ -10,6 +10,7 @@ import android.graphics.drawable.RippleDrawable;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.nsd.NsdServiceInfo;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -75,6 +76,9 @@ public final class MainActivity extends Activity {
     private Session hostedSession;
     private Runnable hostRefresh;
     private GuestConnection guest;
+    private NearbyGames nearby;
+    private LinearLayout nearbyList;
+    private int joinAttempt;
 
     private static final class GuestConnection {
         final String address;
@@ -97,6 +101,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        nearby = new NearbyGames(this, main);
         storage = new AtomicFile(new File(getFilesDir(), "quartermaster.dat"));
         restore();
     }
@@ -124,6 +129,7 @@ public final class MainActivity extends Activity {
             storage.finishWrite(stream);
         } catch (IOException error) {
             if (stream != null) storage.failWrite(stream);
+            nearby.stopAdvertising();
             if (listener != null) listener.close();
             listener = null;
             hostedSession = null;
@@ -135,7 +141,7 @@ public final class MainActivity extends Activity {
     private void home() {
         screen("QuarterMaster", null);
         button(body, "Create a Game", this::starters, true);
-        button(body, "Join local game", this::joinForm, false);
+        button(body, "Join local game", this::browseNearby, false);
         if (getPreferences(MODE_PRIVATE).contains("joinCode")) {
             button(body, "Reconnect to last game", () -> startGuest(
                     getPreferences(MODE_PRIVATE).getString("joinAddress", ""),
@@ -370,9 +376,11 @@ public final class MainActivity extends Activity {
 
     private void openHost(Session session) {
         if (hostedSession == session && listener != null) {
+            nearby.advertise(session.game.name);
             hostLobby(session);
             return;
         }
+        nearby.stopAdvertising();
         if (listener != null) listener.close();
         listener = null;
         hostedSession = null;
@@ -388,6 +396,7 @@ public final class MainActivity extends Activity {
                 }
             });
             hostedSession = session;
+            nearby.advertise(session.game.name);
             hostLobby(session);
         } catch (IOException error) {
             overview(session);
@@ -413,11 +422,12 @@ public final class MainActivity extends Activity {
     private void hostLobby(Session session) {
         screen("Local multiplayer", () -> overview(session));
         hostRefresh = () -> hostLobby(session);
+        label(body, session.game.name, 19);
         List<String> addresses = LocalLink.addresses();
         label(body, addresses.isEmpty() ? "Connect both phones to the same Wi-Fi or phone hotspot."
                 : "Host address · " + String.join(" / ", addresses), 19);
         label(body, "Join code · " + session.hosted.code, 24);
-        label(body, "Players enter the address and code on their phones. Choose which seat each phone controls.", 16);
+        label(body, "Players select this game under Join local game and enter the code. Choose which seat each phone controls.", 16);
         section("Seat requests");
         if (session.hosted.requests.isEmpty()) label(body, "No pending requests.", 16);
         for (java.util.Map.Entry<String, String> request : session.hosted.requests.entrySet()) {
@@ -454,8 +464,70 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void joinForm() {
+    private void browseNearby() {
         screen("Join local game", this::home);
+        section("Nearby games");
+        nearbyList = new LinearLayout(this);
+        nearbyList.setOrientation(LinearLayout.VERTICAL);
+        body.addView(nearbyList);
+        button(body, "Scan again", this::scanNearby, false);
+        button(body, "Enter host address manually", this::joinForm, false);
+        scanNearby();
+    }
+
+    private void scanNearby() {
+        if (nearbyList == null) return;
+        LinearLayout list = nearbyList;
+        java.util.Map<String, NsdServiceInfo> games = new java.util.TreeMap<>();
+        Runnable render = () -> {
+            list.removeAllViews();
+            if (games.isEmpty()) label(list, "Looking for QuarterMaster games on this network…", 16);
+            for (NsdServiceInfo service : games.values()) {
+                button(list, service.getServiceName(), () -> nearbyCode(service), true);
+            }
+        };
+        render.run();
+        nearby.scan(service -> {
+            games.put(service.getServiceName(), service);
+            render.run();
+        }, service -> {
+            games.remove(service.getServiceName());
+            render.run();
+        }, () -> {
+            list.removeAllViews();
+            label(list, "Discovery is unavailable. You can enter the host address manually.", 16);
+        });
+    }
+
+    private void nearbyCode(NsdServiceInfo service) {
+        codePrompt(service.getServiceName(), (code, name) -> {
+            int attempt = ++joinAttempt;
+            toast("Finding the host…");
+            nearby.resolve(service, address -> {
+                if (nearbyList == null || attempt != joinAttempt) return;
+                if (address == null) toast("This host could not be reached. Scan again or enter its address manually.");
+                else if (LocalLink.addresses().contains(address)) toast("This game is hosted on this phone.");
+                else startGuest(address, code, name);
+            });
+        });
+    }
+
+    private void codePrompt(String title, java.util.function.BiConsumer<String, String> join) {
+        LinearLayout form = form();
+        EditText code = field(form, "Six-digit access code", "", true);
+        EditText name = field(form, "Your name", getPreferences(MODE_PRIVATE).getString("joinName", ""), false);
+        dialog(title, form, "Join", () -> {
+            String pin = value(code);
+            String player = value(name);
+            if (!pin.matches("[0-9]{6}") || player.isEmpty() || player.length() > 40) {
+                throw new IllegalArgumentException("Enter the six-digit access code and your name.");
+            }
+            join.accept(pin, player);
+        });
+    }
+
+    private void joinForm() {
+        screen("Enter host address", this::browseNearby);
         label(body, "Connect to the host's Wi-Fi or hotspot, then enter the details shown on the host phone.", 16);
         EditText address = field(body, "Host address", getPreferences(MODE_PRIVATE).getString("joinAddress", ""), false);
         address.setInputType(InputType.TYPE_CLASS_PHONE);
@@ -553,7 +625,7 @@ public final class MainActivity extends Activity {
         if (!previousStatus.equals(connection.status) || connection.snapshot != null
                 && !connection.snapshot.toString().equals(prior)) guestScreen(connection);
         main.removeCallbacks(guestPoll);
-        main.postDelayed(guestPoll, 1200);
+        if (!HostedGame.BAD_CODE.equals(connection.status)) main.postDelayed(guestPoll, 1200);
     }
 
     private final Runnable guestPoll = () -> {
@@ -571,6 +643,10 @@ public final class MainActivity extends Activity {
         JSONObject snapshot = connection.snapshot;
         screen(snapshot == null ? "Join local game" : snapshot.optString("game"), this::leaveGuest);
         if (!connection.status.isEmpty()) label(body, connection.status, 17).setTextColor(ACCENT);
+        if (HostedGame.BAD_CODE.equals(connection.status)) {
+            button(body, "Enter access code again", () -> codePrompt("Join local game",
+                    (code, name) -> startGuest(connection.address, code, name)), true);
+        }
         if (snapshot == null) return;
         boolean editable = connection.status.isEmpty() && !snapshot.optBoolean("finished");
         int seat = snapshot.optInt("seat");
@@ -793,7 +869,10 @@ public final class MainActivity extends Activity {
         button(body, "Activity", () -> activity(session), false);
         if (session.finished) {
             button(body, "Rematch", () -> setup(session.game, session.players), true);
-            button(body, "Reopen session", () -> change(session::reopen, () -> overview(session)), false);
+            button(body, "Reopen session", () -> change(session::reopen, () -> {
+                if (session == hostedSession) nearby.advertise(session.game.name);
+                openSession(session);
+            }), false);
         } else {
             if (session.hosted != null) {
                 String requests = session.hosted.requests.isEmpty() ? "" : " · " + session.hosted.requests.size() + " pending";
@@ -941,6 +1020,7 @@ public final class MainActivity extends Activity {
             for (CheckBox choice : choices) if (choice.isChecked()) winners.add(choice.getText().toString());
             session.finish(winners);
             save();
+            if (session == hostedSession) nearby.stopAdvertising();
             overview(session);
         });
     }
@@ -968,6 +1048,11 @@ public final class MainActivity extends Activity {
     }
 
     private void screen(String title, Runnable parent) {
+        if (nearbyList != null) {
+            nearby.stopScan();
+            nearbyList = null;
+            joinAttempt++;
+        }
         hostRefresh = null;
         back = parent;
         ScrollView scroll = new ScrollView(this);
@@ -989,7 +1074,22 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onRestart() {
+        super.onRestart();
+        if (nearbyList != null) scanNearby();
+    }
+
+    @Override
+    protected void onStop() {
+        nearby.stopScan();
+        joinAttempt++;
+        super.onStop();
+    }
+
+    @Override
     protected void onDestroy() {
+        nearby.stopScan();
+        nearby.stopAdvertising();
         guest = null;
         main.removeCallbacks(guestPoll);
         if (listener != null) listener.close();

@@ -14,6 +14,7 @@ import java.util.Locale;
 import java.util.Map;
 
 final class HostedGame implements Serializable {
+    static final String BAD_CODE = "Check the host's access code.";
     private static final long serialVersionUID = 1L;
     final String code = String.format(Locale.ROOT, "%06d", new SecureRandom().nextInt(1_000_000));
     final String[] devices;
@@ -86,7 +87,7 @@ final class HostedGame implements Serializable {
     }
 
     JSONObject respond(GameState.Session session, JSONObject request, Runnable save) throws JSONException {
-        if (!code.equals(request.optString("code"))) return status("Check the host's join code.");
+        if (!code.equals(request.optString("code"))) return status(BAD_CODE);
         String token = request.optString("token");
         if (!token.matches("[0-9a-f-]{36}")) return status("Invalid device identifier.");
         String action = request.optString("action");
